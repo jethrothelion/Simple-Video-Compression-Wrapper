@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+
+# VIDEO COMPRESSOR, TWO PASS ALWAYS OUTPUT 20mb
+#
+# Usage: compress                 (prompts for everything)
+#        compress INPUT           (assumes default values)
+#        compress INPUT [TARGET_MB] [AUDIO_KBPS] [PRESET] [OUTPUT] [RESOLUTION] [FFMPEG_FLAGS...]
+#
+# Pass "" for any optional argument to get its default.
+set -euo pipefail
+
+# ---- Defaults: edit these to customize ----
+DEFAULT_TARGET_MB=20      # 1 MB = 1,000,000 bytes
+DEFAULT_AUDIO_KBPS=96
+DEFAULT_PRESET=medium     # ultrafast ... medium ... veryslow
+DEFAULT_RESOLUTION=720    # max height; smaller videos are never enlarged
+MIN_VIDEO_KBPS=100        # never go below this, even if the target is missed
+SIZE_BUDGET=0.97          # share of the target to spend; the rest is headroom
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# ---- Collect settings ----
+# extra ffmpeg flags to pass
+extra_flags=()
+
+# no arg path
+if [[ $# -eq 0 ]]; then
+  # No -r on the path prompts: dragging a file into a macOS terminal escapes
+  # spaces with backslashes, and read has to undo that.
+  read -e -p "Video path: " input
+  read -r -p "Target size in MB [$DEFAULT_TARGET_MB]: " target_mb
+  read -r -p "Audio bitrate in kbps [$DEFAULT_AUDIO_KBPS]: " audio_kbps
+  read -r -p "FFmpeg preset [$DEFAULT_PRESET]: " preset
+  read -e -p "Output path [auto]: " output
+  read -r -p "Max resolution [$DEFAULT_RESOLUTION]: " resolution
+  read -r -p "Extra ffmpeg flags [none]: " -a extra_flags
+
+  # Undo what the shell would normally handle: wrapping quotes and a leading ~/
+  input="${input#\'}"
+  input="${input%\'}"
+  if [[ "$input" == "~/"* ]]; then input="$HOME/${input:2}"; fi
+  if [[ "$output" == "~/"* ]]; then output="$HOME/${output:2}"; fi
+# arg path
+else
+  input="$1"
+  target_mb="${2:-}"
+  audio_kbps="${3:-}"
+  preset="${4:-}"
+  output="${5:-}"
+  resolution="${6:-}"
+  extra_flags=("${@:7}")
+fi
+
+target_mb="${target_mb:-$DEFAULT_TARGET_MB}"
+audio_kbps="${audio_kbps:-$DEFAULT_AUDIO_KBPS}"
+preset="${preset:-$DEFAULT_PRESET}"
+resolution="${resolution:-$DEFAULT_RESOLUTION}"
+resolution="${resolution%p}"   # allow 720p as well as 720
+output="${output:-${input%.*}_${target_mb}mb.mp4}"
+
+# ---- Validate ----
+[[ -f "$input" ]] || die "file not found: $input"
+if [[ "$output" -ef "$input" ]]; then die "output would overwrite the input: $output"; fi
+for number in "$target_mb" "$audio_kbps" "$resolution"; do
+  [[ "$number" =~ ^[0-9.]+$ ]] || die "expected a plain number, got: $number"
+done
+
+# ---- Work out the video bitrate ----
+duration=$(ffprobe -v error -show_entries format=duration \
+  -of default=noprint_wrappers=1:nokey=1 -i "$input")
+
+# 1 MB = 8000 kilobits, and ffmpeg's "k" also means 1000.
+video_kbps=$(awk -v mb="$target_mb" -v budget="$SIZE_BUDGET" -v dur="$duration" -v aud="$audio_kbps" \
+  'BEGIN { print int(mb * 8000 * budget / dur - aud) }')
+
+if (( video_kbps < MIN_VIDEO_KBPS )); then
+  echo "Warning: ${target_mb}MB is too small for this length; using ${MIN_VIDEO_KBPS}k video, so the file will be larger." >&2
+  video_kbps=$MIN_VIDEO_KBPS
+fi
+
+# ---- Encode ----
+pass_dir=$(mktemp -d)
+trap 'rm -rf -- "$pass_dir"' EXIT
+
+# Options both passes share. Extra flags go last so they override the rest.
+# -nostdin stops ffmpeg eating a caller's input.
+# ${extra_flags[@]+...} keeps an empty array safe on macOS's bash 3.2.
+common=(
+  -nostdin -y -v warning -stats -i "$input"
+  -c:v libx264 -b:v "${video_kbps}k" -preset "$preset" -pix_fmt yuv420p
+  -vf "scale=-2:'min($resolution,ih)'"
+  -c:a aac -b:a "${audio_kbps}k"
+  -passlogfile "$pass_dir/ffmpeg2pass"
+  ${extra_flags[@]+"${extra_flags[@]}"}
+)
+
+echo "Targeting ${target_mb}MB (~${video_kbps}k video + ${audio_kbps}k audio, preset: ${preset}, max ${resolution}p)..."
+
+echo "Pass 1/2: analyzing"
+ffmpeg "${common[@]}" -pass 1 -an -f null /dev/null
+
+echo "Pass 2/2: encoding"
+ffmpeg "${common[@]}" -pass 2 -movflags +faststart "$output"
+
+actual_mb=$(wc -c < "$output" | awk '{ printf "%.2f", $1 / 1000000 }')
+echo "Done: $output (${actual_mb}MB)"
